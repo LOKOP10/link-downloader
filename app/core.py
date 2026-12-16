@@ -1143,6 +1143,13 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
     tiered = (info.get('extractor_key') or '').startswith('BiliBili') and any(
         isinstance(f.get('quality'), int) and f.get('format') and _is_video(f) for f in formats)
 
+    # 有的网站用 yt-dlp 的 quality 标明清晰度顺序，却不写分辨率（如 Iwara 的 Source：quality=3、没有 height）。
+    # 只有全部视频格式的 quality 都是 int、确实有格式缺分辨率、且 quality 分得出高低时才以它为主排序；
+    # 否则沿用分辨率排序，避免影响把 quality 当常量/只在有分辨率时才用的站点（如 xnxx、CNN）。
+    videos = [f for f in formats if _is_video(f) and (hdr or (f.get('dynamic_range') or 'SDR').upper() == 'SDR')]
+    rank_by_quality = (bool(videos) and all(isinstance(f.get('quality'), int) for f in videos)
+                       and any(not short_side(f) for f in videos) and len({f['quality'] for f in videos}) > 1)
+
     groups = {}
     for f in formats:
         if not _is_video(f):
@@ -1160,7 +1167,13 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         if not res and isinstance(f.get('quality'), int) and f.get('format_note'):
             # 只给档位名、不给分辨率的（B站直播：超清 / 蓝光 / 原画…）：一个档位一行，从高到低
             note, level = f['format_note'], f['quality']
-        key = (f.get('quality') or 0, 0, '', '') if tiered else (res, level, '' if dr == 'SDR' else dr, note)
+        if tiered:
+            key = (f.get('quality') or 0, 0, '', '')
+        elif rank_by_quality:
+            # quality 相同还要按分辨率和帧率等分开，不能把同档的不同版本并掉
+            key = ((f['quality'], res), fps_tag, '' if dr == 'SDR' else dr, note)
+        else:
+            key = (res, level, '' if dr == 'SDR' else dr, note)
         groups.setdefault(key, []).append(f)
     groups = {k: pick_format(fs, codec_pref, duration) for k, fs in groups.items()}
 

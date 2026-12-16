@@ -1926,6 +1926,113 @@ class CodecPreferenceTest(unittest.TestCase):
             b._core, b._media_caps, b._codec_pref = saved
 
 
+class IwaraSourceQualityTest(unittest.TestCase):
+    """Iwara 的 yt-dlp 格式只有 format_id / url / ext / quality / height：Source=3 没有 height，仍要排在 540p / 360p 前面。
+    全部视频格式的 quality 都是 int、确有格式缺分辨率且 quality 分得出高低时，以 quality 为主并在同档内保留分辨率的区别；
+    缺 quality / 部分不是 int / 全都有分辨率（quality 只是常量或偏好）的站点仍按分辨率降序。"""
+
+    @staticmethod
+    def iwara(*names):
+        """照 yt-dlp IwaraIE._extract_formats 的字段形状造格式：preview=0，360=1，540=2，Source=3；Source 没有 height / width / format_note。"""
+        quality = {'preview': 0, '360': 1, '540': 2, 'Source': 3}
+        formats = []
+        for name in names:
+            f = {'format_id': name, 'url': f'https://files.iwara.tv/file/{name}', 'ext': 'mp4', 'quality': quality[name]}
+            if name.isdigit():
+                f['height'] = int(name)
+            formats.append(f)
+        return {'id': 'iwara-test', 'title': '测试视频', 'duration': 60, 'formats': formats}
+
+    @staticmethod
+    def choices(options):
+        return [(o.tag, o.format) for o in options if o.kind == 'video']
+
+    def test_source_without_height_ranks_first(self):
+        """360 + 540 + Source：Source 没有 height，也要按 quality=3 排第一；摘要为「1:00 · 最高 Source」"""
+        info = self.iwara('360', '540', 'Source')
+        options = core.build_options(info)
+        self.assertEqual(self.choices(options), [('Source', 'Source'), ('540p', '540'), ('360p', '360')])
+        videos = [o for o in options if o.kind == 'video']
+        self.assertEqual((videos[0].tag, videos[0].format), ('Source', 'Source'))
+        self.assertEqual(core.short_summary(info, options, '1:00'), '1:00 · 最高 Source')
+
+    def test_preview_does_not_swallow_source(self):
+        """preview 和 Source 都没有 height，但 quality 是 0 / 3：要分成 4 个独立视频选项，Source 不能被 preview 顶掉"""
+        info = self.iwara('preview', '360', '540', 'Source')
+        options = core.build_options(info)
+        self.assertEqual(self.choices(options), [('Source', 'Source'), ('540p', '540'), ('360p', '360'),
+                                                 ('preview', 'preview')])
+        videos = [o for o in options if o.kind == 'video']
+        self.assertEqual((videos[0].tag, videos[0].format), ('Source', 'Source'))
+        self.assertEqual(core.short_summary(info, options, '1:00'), '1:00 · 最高 Source')
+
+    def test_without_quality_still_ranks_by_resolution(self):
+        """旧站点没有 quality：仍按分辨率（短边）从高到低排，最高项的摘要不变"""
+        info = {'id': 'old-test', 'title': '旧站点', 'duration': 60, 'formats': [
+            {'format_id': 'old-360', 'url': 'https://old.example/360.mp4', 'ext': 'mp4', 'height': 360},
+            {'format_id': 'old-1080', 'url': 'https://old.example/1080.mp4', 'ext': 'mp4', 'height': 1080},
+            {'format_id': 'old-720', 'url': 'https://old.example/720.mp4', 'ext': 'mp4', 'height': 720}]}
+        options = core.build_options(info)
+        self.assertEqual(self.choices(options), [('1080p', 'old-1080'), ('720p', 'old-720'), ('360p', 'old-360')])
+        self.assertEqual(core.short_summary(info, options, '1:00'), '1:00 · 最高 1080p')
+
+    def test_partial_quality_keeps_resolution_order(self):
+        """只有部分视频格式带 quality：不满足「全部是 int」，仍整体按分辨率降序，不能一半按 quality 排"""
+        mixed = {'id': 'mixed-test', 'title': '混合', 'duration': 60, 'formats': [
+            {'format_id': 'old-1080', 'url': 'https://old.example/1080.mp4', 'ext': 'mp4', 'height': 1080},
+            {'format_id': 'q360', 'url': 'https://old.example/360.mp4', 'ext': 'mp4', 'height': 360, 'quality': 3},
+            {'format_id': 'q720', 'url': 'https://old.example/720.mp4', 'ext': 'mp4', 'height': 720, 'quality': 1}]}
+        self.assertEqual(self.choices(core.build_options(mixed)),
+                         [('1080p', 'old-1080'), ('720p', 'q720'), ('360p', 'q360')])
+        # Iwara 里只有 Source 缺 quality：同样回到旧排序，Source 仍在最后
+        info = self.iwara('360', '540', 'Source')
+        del info['formats'][-1]['quality']
+        options = core.build_options(info)
+        self.assertEqual(self.choices(options), [('540p', '540'), ('360p', '360'), ('Source', 'Source')])
+        self.assertEqual(core.short_summary(info, options, '1:00'), '1:00 · 最高 540p')
+
+    def test_non_int_quality_keeps_resolution_order(self):
+        """quality 不是 int（如字符串）不算「都是 int」：仍按分辨率降序"""
+        info = {'id': 'mixed-test', 'title': '混合', 'duration': 60, 'formats': [
+            {'format_id': 'q1080', 'url': 'https://old.example/1080.mp4', 'ext': 'mp4', 'height': 1080, 'quality': 1},
+            {'format_id': 'q720', 'url': 'https://old.example/720.mp4', 'ext': 'mp4', 'height': 720, 'quality': 3},
+            {'format_id': 'q360', 'url': 'https://old.example/360.mp4', 'ext': 'mp4', 'height': 360, 'quality': 'high'}]}
+        options = core.build_options(info)
+        self.assertEqual(self.choices(options), [('1080p', 'q1080'), ('720p', 'q720'), ('360p', 'q360')])
+        self.assertEqual(core.short_summary(info, options, '1:00'), '1:00 · 最高 1080p')
+
+    def test_all_have_resolution_keeps_resolution_order_despite_int_quality(self):
+        """像 CNN 这样每个分辨率都写了相同 quality=1 的站点：都有分辨率，不能按 quality 合并或改序"""
+        info = {'id': 'const-quality', 'title': '常量 quality', 'duration': 60, 'formats': [
+            {'format_id': 'h540', 'url': 'https://x/540.mp4', 'ext': 'mp4', 'height': 540, 'quality': 1},
+            {'format_id': 'h1080', 'url': 'https://x/1080.mp4', 'ext': 'mp4', 'height': 1080, 'quality': 1},
+            {'format_id': 'h720', 'url': 'https://x/720.mp4', 'ext': 'mp4', 'height': 720, 'quality': 1}]}
+        self.assertEqual(self.choices(core.build_options(info)), [('1080p', 'h1080'), ('720p', 'h720'), ('540p', 'h540')])
+        # 即使整数的 quality 与分辨率顺序相反，只要所有格式都有分辨率，也保持旧的分辨率排序
+        for f, q in zip(info['formats'], (1, 3, 2)):
+            f['quality'] = q
+        self.assertEqual(self.choices(core.build_options(info)), [('1080p', 'h1080'), ('720p', 'h720'), ('540p', 'h540')])
+
+    def test_float_quality_keeps_resolution_order(self):
+        """quality 是 float（如 YouTube 的 8.0 / 7.0）时，即使有格式缺分辨率也不得误入 quality 主排序"""
+        info = {'id': 'yt-quality', 'title': '浮点 quality', 'duration': 60, 'extractor_key': 'Youtube', 'formats': [
+            {'format_id': 'yt360', 'url': 'https://x/360.mp4', 'ext': 'mp4', 'height': 360, 'quality': 6.0},
+            {'format_id': 'yt1080', 'url': 'https://x/1080.mp4', 'ext': 'mp4', 'height': 1080, 'quality': 8.0},
+            {'format_id': 'yt720', 'url': 'https://x/720.mp4', 'ext': 'mp4', 'height': 720, 'quality': 7.0},
+            {'format_id': 'Source', 'url': 'https://x/source.mp4', 'ext': 'mp4', 'quality': 9.0}]}
+        options = core.build_options(info)
+        self.assertEqual(self.choices(options), [('1080p', 'yt1080'), ('720p', 'yt720'), ('360p', 'yt360'), ('Source', 'Source')])
+        self.assertEqual(core.short_summary(info, options, '1:00'), '1:00 · 最高 1080p')
+
+    def test_same_quality_keeps_distinct_resolutions(self):
+        """quality 相同的多个分辨率也要分列（如 HLS 各档共用 quality=2），不能只留一个；Source 仍排最前"""
+        info = {'id': 'same-quality', 'title': '同档不同分辨率', 'duration': 60, 'formats': [
+            {'format_id': 'h720', 'url': 'https://x/720.m3u8', 'ext': 'mp4', 'height': 720, 'quality': 2},
+            {'format_id': 'h1080', 'url': 'https://x/1080.m3u8', 'ext': 'mp4', 'height': 1080, 'quality': 2},
+            {'format_id': 'Source', 'url': 'https://x/source.mp4', 'ext': 'mp4', 'quality': 3}]}
+        self.assertEqual(self.choices(core.build_options(info)), [('Source', 'Source'), ('1080p', 'h1080'), ('720p', 'h720')])
+
+
 @needs('yt_dlp')
 class XGifTest(unittest.TestCase):
     """X 的动图（2-10）：默认存成 GIF；普通视频不能出现任何 GIF 选项；修好让安卓不认文件的那处错误"""
